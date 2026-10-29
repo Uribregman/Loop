@@ -1,33 +1,63 @@
 {
-  "fill" : {
-    "automatic-gradient" : "extended-srgb:1.00000,1.00000,1.00000,1.00000"
+  "fill": {
+    "automatic-gradient": "extended-srgb:1.00000,1.00000,1.00000,1.00000"
   },
-  "groups" : [
+  "groups": [
     {
-      "blur-material-specializations" : [
-        { "appearance" : "tinted", "value" : 0.5 }
-      ],
-      "layers" : [
+      "blur-material-specializations": [
         {
-          "glass" : true,
-          "image-name-specializations" : [
-            { "value" : "ring-green.svg" },
-            { "appearance" : "tinted", "value" : "ring-high-contrast.svg" }
-          ],
-          "name" : "ring"
+          "appearance": "tinted",
+          "value": 0.5
         }
       ],
-      "shadow-specializations" : [
-        { "value" : { "kind" : "neutral", "opacity" : 0.5 } },
-        { "appearance" : "tinted", "value" : { "kind" : "neutral", "opacity" : 0.8 } }
+      "layers": [
+        {
+          "glass": true,
+          "image-name-specializations": [
+            {
+              "value": "ring-green.svg"
+            },
+            {
+              "appearance": "tinted",
+              "value": "ring-high-contrast.svg"
+            }
+          ],
+          "name": "ring"
+        }
       ],
-      "translucency-specializations" : [
-        { "value" : { "enabled" : false, "value" : 0.5 } },
-        { "appearance" : "tinted", "value" : { "enabled" : true, "value" : 0.75 } }
+      "shadow-specializations": [
+        {
+          "value": {
+            "kind": "layer-color",
+            "opacity": 0.7
+          }
+        },
+        {
+          "appearance": "tinted",
+          "value": {
+            "kind": "neutral",
+            "opacity": 0.8
+          }
+        }
+      ],
+      "translucency-specializations": [
+        {
+          "value": {
+            "enabled": false,
+            "value": 0.5
+          }
+        },
+        {
+          "appearance": "tinted",
+          "value": {
+            "enabled": true,
+            "value": 0.75
+          }
+        }
       ]
     }
   ],
-  "supported-platforms" : {
-    "squares" : "shared"
+  "supported-platforms": {
+    "squares": "shared"
   }
 }
