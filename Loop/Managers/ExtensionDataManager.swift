@@ -72,6 +72,103 @@ final class ExtensionDataManager {
                 ExtensionDataManager.intentExtensionInfo = info
             }
         }
+
+        writeSettingsSnapshotIfChanged()
+    }
+
+    // MARK: - Read-only settings copy for the health dashboard (Claude v5.7.3)
+    //
+    // A COPY of the therapy settings, written into the App Group so Uri's health
+    // dashboard can SHOW them. Nothing ever reads this key back inside Loop, so
+    // it cannot change dosing: Loop's real settings stay where they always were.
+    // Written at launch and whenever the copy would differ (checked on every
+    // LoopDataUpdated, which includes settings changes). Cheap: a few small
+    // dictionaries, and no write at all when nothing changed.
+
+    static let settingsSnapshotKey = "healthDashboardSettingsSnapshot"
+    static let settingsSnapshotVersion = 1
+
+    private func writeSettingsSnapshotIfChanged() {
+        guard let defaults = ExtensionDataManager.defaults else { return }
+        let body = settingsSnapshotBody(unit: deviceManager.preferredGlucoseUnit)
+        let old = defaults.dictionary(forKey: Self.settingsSnapshotKey) ?? [:]
+        var oldBody = old
+        oldBody.removeValue(forKey: "updatedAt")
+        if NSDictionary(dictionary: oldBody).isEqual(to: body) { return }
+        var snapshot = body
+        snapshot["updatedAt"] = Date()
+        defaults.set(snapshot, forKey: Self.settingsSnapshotKey)
+    }
+
+    private func settingsSnapshotBody(unit: HKUnit) -> [String: Any] {
+        let settings = deviceManager.loopManager.settings
+        let therapy = deviceManager.loopManager.therapySettings
+
+        func value(_ q: HKQuantity) -> Double { q.doubleValue(for: unit) }
+        func range(_ r: ClosedRange<HKQuantity>) -> [String: Any] {
+            ["min": value(r.lowerBound), "max": value(r.upperBound)]
+        }
+        func entries(_ items: [RepeatingScheduleValue<Double>]) -> [[String: Any]] {
+            items.map { ["start": $0.startTime, "value": $0.value] }
+        }
+
+        var raw: [String: Any] = [
+            "version": Self.settingsSnapshotVersion,
+            "glucoseUnit": unit.unitString,
+            "closedLoop": settings.dosingEnabled,
+            "dosingStrategy": settings.automaticDosingStrategy == .automaticBolus ? "automaticBolus" : "tempBasalOnly",
+        ]
+
+        if let schedule = settings.glucoseTargetRangeSchedule {
+            raw["correctionRange"] = schedule.items.map { item -> [String: Any] in
+                ["start": item.startTime,
+                 "min": HKQuantity(unit: schedule.unit, doubleValue: item.value.minValue).doubleValue(for: unit),
+                 "max": HKQuantity(unit: schedule.unit, doubleValue: item.value.maxValue).doubleValue(for: unit)]
+            }
+        }
+        if let r = settings.preMealTargetRange { raw["preMealRange"] = range(r) }
+        if let r = settings.legacyWorkoutTargetRange { raw["workoutRange"] = range(r) }
+
+        if let isf = therapy.insulinSensitivitySchedule {
+            raw["insulinSensitivity"] = isf.items.map { item -> [String: Any] in
+                ["start": item.startTime,
+                 "value": HKQuantity(unit: isf.unit, doubleValue: item.value).doubleValue(for: unit)]
+            }
+        }
+        if let cr = therapy.carbRatioSchedule { raw["carbRatio"] = entries(cr.items) }
+        if let basal = therapy.basalRateSchedule {
+            raw["basal"] = entries(basal.items)
+            raw["scheduledBasalPerDay"] = basal.total()
+        }
+
+        if let v = settings.maximumBasalRatePerHour { raw["maxBasal"] = v }
+        if let v = settings.maximumBolus { raw["maxBolus"] = v }
+        if let t = settings.suspendThreshold { raw["suspendThreshold"] = value(t.quantity) }
+        if let model = settings.defaultRapidActingModel { raw["insulinModel"] = model.rawValue }
+
+        raw["overridePresets"] = settings.overridePresets.map { preset -> [String: Any] in
+            var p: [String: Any] = ["name": preset.name, "symbol": preset.symbol]
+            switch preset.duration {
+            case .finite(let seconds): p["duration"] = seconds
+            case .indefinite: p["duration"] = -1.0
+            }
+            if let r = preset.settings.targetRange { p["targetRange"] = range(r) }
+            if let s = preset.settings.insulinNeedsScaleFactor { p["insulinNeedsScale"] = s }
+            return p
+        }
+
+        // What the statistics page itself uses (see StatsLiveReport.rememberedSettings).
+        let remembered = StatsLiveReport.rememberedSettings()
+        if let v = remembered.currentISF { raw["statsISFAverageMgdl"] = v }
+        if let v = remembered.currentCarbRatio { raw["statsCarbRatioAverage"] = v }
+        if let v = remembered.scheduledBasalPerDay { raw["statsScheduledBasalPerDay"] = v }
+        raw["statsBasalScheduleHistory"] = remembered.basalSchedule.map { entry -> [String: Any] in
+            var e: [String: Any] = ["start": entry.startOffset, "unitsPerHour": entry.unitsPerHour]
+            if let since = entry.since { e["since"] = since }
+            return e
+        }
+
+        return raw
     }
     
     private func createIntentsContext(_ completion: @escaping (_ context: IntentExtensionInfo?) -> Void) {
