@@ -8,13 +8,13 @@
 //  on the left, the meal identity on the right — over a scroll of carb boxes.
 //
 //  No value editor can trap you:
-//    • times          → `DatePicker(.compact)`  (self-dismissing popover)
+//    • both times     → a chip opening `TimePickerPanel`: hour/minute wheels over
+//                       three round buttons (day, step, hold to reset)
 //    • absorption     → a chip + wheel in a self-dismissing popover
-//    • the bubbles    → close on a tap anywhere around them
-//  There is deliberately no custom "which picker is open" state. The previous
-//  version tracked that by hand and inlined `.wheel` pickers, which pushed the
-//  very chip that opened them out from under the user's finger — leaving no
-//  reliable way back out. Native controls own their own dismissal.
+//    • bubble, panel  → close on a tap anywhere around them
+//  The time panel floats above the screen and never moves the chip that opened
+//  it. An earlier version inlined `.wheel` pickers, which pushed that chip out
+//  from under the user's finger and left no reliable way back out.
 //
 //  AI compatibility: this file is presentation only. `MealEntryViewModel` is
 //  untouched, so AI prefill of the name, emoji and sub-blocks still applies.
@@ -30,9 +30,17 @@ struct MealEntryView: View {
     @Environment(\.dismissAction) private var dismiss
     @EnvironmentObject private var displayGlucosePreference: DisplayGlucosePreference
 
-    /// The two floating top bubbles. Only one is open at a time.
-    enum TopBubble: Hashable { case time, meal }
-    @State private var expandedBubble: TopBubble?
+    @State private var isMealBubbleOpen = false
+
+    /// The time whose panel is open, if any, and the chip the panel hangs from.
+    private enum TimeTarget: Hashable { case meal, block(UUID) }
+    @State private var openTime: TimeTarget?
+    @State private var openTimeChip: CGRect = .zero
+    /// Where each time chip is. A plain reference on purpose: the chips move on
+    /// every scroll step, and that must not redraw the screen.
+    private final class ChipFrames { var frames: [TimeTarget: CGRect] = [:] }
+    @State private var chipFrames = ChipFrames()
+    private static let coordinateSpaceName = "mealEntry"
 
     /// Shared namespace so the bubbles morph as one glass material.
     @Namespace private var bubbleGlass
@@ -43,8 +51,7 @@ struct MealEntryView: View {
     @State private var showMealEmojiPicker = false
     @State private var headerPickerSource: UIImagePickerController.SourceType = .photoLibrary
     @State private var emojiPickerBlockID: UUID?
-    /// Which block's offset-time / absorption wheel is showing, if any.
-    @State private var offsetPickerBlockID: UUID?
+    /// Which block's absorption wheel is showing, if any.
     @State private var absorptionPickerBlockID: UUID?
     @State private var showDeleteConfirm = false
 
@@ -63,7 +70,7 @@ struct MealEntryView: View {
             ZStack(alignment: .bottomTrailing) {
                 Color.loopScreenBackground
                     .ignoresSafeArea()
-                    .onTapGesture { collapseBubbles() }
+                    .onTapGesture { collapseMealBubble() }
 
                 ScrollView {
                     VStack(spacing: 16) {
@@ -95,6 +102,8 @@ struct MealEntryView: View {
                 bolusNavigationLink
             }
             .overlay(alignment: .top) { topBubbles }
+            .overlay { timePanelLayer }
+            .coordinateSpace(.named(Self.coordinateSpaceName))
             .navigationTitle(viewModel.isFavoriteEditing
                 ? Text("Favorite Meal", comment: "Favorite meal editor title")
                 : Text("Add Meal", comment: "Meal entry screen title"))
@@ -102,7 +111,10 @@ struct MealEntryView: View {
             .loopSoftTopEdge()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(action: dismiss) { Text("Cancel", comment: "Button label for cancel") }
+                    Button {
+                        viewModel.discardChanges()
+                        dismiss()
+                    } label: { Text("Cancel", comment: "Button label for cancel") }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(action: confirmSubmit) {
@@ -152,10 +164,11 @@ struct MealEntryView: View {
                 if finished { dismiss() }
             }
             .sensoryFeedback(.impact(weight: .light), trigger: viewModel.subBlocks.count)
-            .sensoryFeedback(.selection, trigger: expandedBubble)
+            .sensoryFeedback(.selection, trigger: isMealBubbleOpen)
+            .sensoryFeedback(.selection, trigger: openTime)
             .sensoryFeedback(.impact(flexibility: .soft), trigger: viewModel.isFavorited)
             .sensoryFeedback(.success, trigger: viewModel.shouldDismiss) { _, new in new }
-            .sensoryFeedback(.impact(weight: .medium), trigger: viewModel.didUsePlus15Meal) { _, new in new }
+            .sensoryFeedback(.impact(weight: .medium), trigger: viewModel.timeStepCount)
             .alert(Text("Delete carb entries?", comment: "Delete confirmation title"),
                    isPresented: $showDeleteConfirm) {
                 Button(NSLocalizedString("Delete", comment: "Delete"), role: .destructive) { viewModel.submit() }
@@ -164,14 +177,24 @@ struct MealEntryView: View {
                 Text(String(format: NSLocalizedString("This will remove %d carb record(s) you took out of this meal.", comment: "Delete confirmation body"), viewModel.pendingDeletionCount))
             }
         }
+        // Swiping the screen away would skip `discardChanges()`.
+        .interactiveDismissDisabled(viewModel.hasUnconfirmedChanges)
     }
 
     private func confirmSubmit() {
+        // A keyboard left open comes back with this screen after the bolus screen,
+        // but SwiftUI then does not lift the Continue pill, which hides behind it.
+        closeKeyboard()
         if viewModel.pendingDeletionCount > 0 {
             showDeleteConfirm = true
         } else {
             viewModel.submit()
         }
+    }
+
+    /// Whichever field has it: an amount or the meal name.
+    private func closeKeyboard() {
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
     }
 
     // MARK: - Floating top bubbles
@@ -195,24 +218,21 @@ struct MealEntryView: View {
     }
 
     private var isMenuInteractionShieldPresented: Bool {
-        expandedBubble != nil || offsetPickerBlockID != nil || absorptionPickerBlockID != nil
+        isMealBubbleOpen || absorptionPickerBlockID != nil
     }
 
     private func dismissMenus() {
-        collapseBubbles()
-        offsetPickerBlockID = nil
+        collapseMealBubble()
         absorptionPickerBlockID = nil
     }
 
-    private func collapseBubbles() {
-        guard expandedBubble != nil else { return }
-        withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) { expandedBubble = nil }
+    private func collapseMealBubble() {
+        guard isMealBubbleOpen else { return }
+        toggleMealBubble()
     }
 
-    private func toggleBubble(_ bubble: TopBubble) {
-        withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) {
-            expandedBubble = (expandedBubble == bubble) ? nil : bubble
-        }
+    private func toggleMealBubble() {
+        withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) { isMealBubbleOpen.toggle() }
     }
 
     // MARK: Time bubble
@@ -222,68 +242,117 @@ struct MealEntryView: View {
     private var mealTimeBinding: Binding<Date> {
         Binding(
             get: { viewModel.mealTime },
-            set: {
-                viewModel.mealTime = $0
-                viewModel.offsetTime = $0
-                viewModel.propagateOffset()
-            }
+            set: { viewModel.setMealTime($0) }
         )
     }
 
     private var timeBubble: some View {
-        let isOpen = expandedBubble == .time
-        return VStack(alignment: .leading, spacing: 12) {
-            Button { toggleBubble(.time) } label: {
-                HStack(spacing: 8) {
-                    if isOpen {
-                        Image(systemName: "clock.fill")
-                            .font(.title3)
-                            .symbolRenderingMode(.hierarchical)
-                            .foregroundStyle(Color.accentColor)
-                    }
-                    Text(viewModel.mealTime, style: .time)
-                        .font(.subheadline.weight(.semibold))
-                        .monospacedDigit()
-                }
+        Button { openTimePanel(.meal) } label: {
+            Text(MealDay.timeText(viewModel.mealTime))
+                .font(.subheadline.weight(.semibold))
+                .monospacedDigit()
                 .padding(.horizontal, 16)
                 .padding(.vertical, 11)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(PressExpandButtonStyle())
-
-            if isOpen {
-                VStack(spacing: 12) {
-                    // Compact, NOT wheel: the system popover dismisses itself,
-                    // so there is always a way out.
-                    DatePicker("", selection: mealTimeBinding, displayedComponents: [.hourAndMinute])
-                        .datePickerStyle(.compact)
-                        .labelsHidden()
-                    mealPlus15Button
-                }
-                .padding(.horizontal, 14)
-                .padding(.bottom, 14)
-                .transition(.opacity)
-            }
         }
-        .frame(width: isOpen ? Self.bubbleWidth : nil, alignment: .leading)
-        .contentShape(bubbleShape(expanded: isOpen))
-        .onTapGesture {}
-        .glassEffect(.regular.interactive(), in: bubbleShape(expanded: isOpen))
+        .buttonStyle(timeChipStyle(.meal))
         .glassEffectID("mealTimeBubble", in: bubbleGlass)
+        .modifier(tracksChip(.meal))
     }
 
-    private var mealPlus15Button: some View {
-        Button { viewModel.setMealTimePlus15() } label: {
-            Text("+15", comment: "Preset button: meal time 15 minutes from now")
-                .font(.subheadline.weight(.bold))
-                .foregroundStyle(viewModel.didUsePlus15Meal ? Color.secondary : .primary)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 10)
+    // MARK: Time panel
+
+    private func timeChipStyle(_ target: TimeTarget) -> GlassButtonStyle<Capsule> {
+        GlassButtonStyle(openTime == target
+            ? .regular.tint(Color.loopSelectionTint).interactive()
+            : .regular.interactive(), in: Capsule())
+    }
+
+    /// Keeps the chip's frame, and moves an open panel along with its chip.
+    private func tracksChip(_ target: TimeTarget) -> some ViewModifier {
+        ChipFrameReader(coordinateSpace: Self.coordinateSpaceName) { frame in
+            chipFrames.frames[target] = frame
+            if openTime == target { openTimeChip = frame }
         }
-        .buttonStyle(GlassButtonStyle(
-            viewModel.didUsePlus15Meal ? .regular : .regular.tint(Color.loopControlTint).interactive(),
-            in: Capsule()))
-        .disabled(viewModel.didUsePlus15Meal)
+    }
+
+    private func openTimePanel(_ target: TimeTarget) {
+        closeKeyboard()
+        collapseMealBubble()
+        openTimeChip = chipFrames.frames[target] ?? .zero
+        withAnimation(TimePickerPanel.openAnimation) { openTime = target }
+    }
+
+    private func closeTimePanel() {
+        withAnimation(TimePickerPanel.closeAnimation) { openTime = nil }
+    }
+
+    /// Looked up by id on every access, so a panel still animating out can never
+    /// reach a box that is gone.
+    private func offsetTimeBinding(_ id: UUID) -> Binding<Date> {
+        Binding(
+            get: { viewModel.subBlocks.first { $0.id == id }?.offsetTime ?? viewModel.mealTime },
+            set: { date in
+                guard let index = viewModel.subBlocks.firstIndex(where: { $0.id == id }) else { return }
+                viewModel.subBlocks[index].offsetTime = date
+            }
+        )
+    }
+
+    /// The open time panel, hanging under its chip (or above it when there is no
+    /// room below), over a layer that closes it on a tap anywhere around it.
+    private var timePanelLayer: some View {
+        GeometryReader { screen in
+            let size = TimePickerPanel.size
+            let margin: CGFloat = 16
+            let gap: CGFloat = 10
+            let isBelow = openTimeChip.maxY + gap + size.height <= screen.size.height
+            let x = min(max(openTimeChip.midX - size.width / 2, margin),
+                        screen.size.width - margin - size.width)
+            let y = isBelow ? openTimeChip.maxY + gap : max(0, openTimeChip.minY - gap - size.height)
+
+            if openTime != nil {
+                Color.black.opacity(0.001)
+                    .ignoresSafeArea()
+                    .onTapGesture { closeTimePanel() }
+                    // Gone at once, so the next tap is not caught while the panel leaves.
+                    .transition(.identity)
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityLabel(Text("Close", comment: "Closes the open time picker"))
+            }
+            if let openTime {
+                timePanel(openTime)
+                    .frame(width: size.width, height: size.height)
+                    .transition(.scale(scale: 0.2, anchor: UnitPoint(
+                        x: (openTimeChip.midX - x) / size.width, y: isBelow ? 0 : 1)).combined(with: .opacity))
+                    .offset(x: x, y: y)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func timePanel(_ target: TimeTarget) -> some View {
+        switch target {
+        case .meal:
+            TimePickerPanel(
+                date: mealTimeBinding,
+                stepTitle: Text("+15", comment: "Preset button: meal time 15 minutes later"),
+                stepLabel: Text("15 minutes later", comment: "Accessibility label of the +15 button"),
+                resetLabel: viewModel.isEditing
+                    ? Text("Back to original time", comment: "Accessibility label of the hold button, editing a meal")
+                    : Text("Back to now", comment: "Accessibility label of the hold button, new meal"),
+                onStep: { viewModel.addToMealTime(.minutes(15)) },
+                onReset: { viewModel.resetMealTime() })
+        case .block(let id):
+            TimePickerPanel(
+                date: offsetTimeBinding(id),
+                stepTitle: Text("+1h", comment: "Preset button: offset time 1 hour later"),
+                stepLabel: Text("1 hour later", comment: "Accessibility label of the +1h button"),
+                resetLabel: viewModel.subBlocks.first { $0.id == id }?.originalTime != nil
+                    ? Text("Back to original time", comment: "Accessibility label of the hold button, editing a meal")
+                    : Text("Back to meal time", comment: "Accessibility label of the hold button, new carb box"),
+                onStep: { viewModel.addToOffsetTime(.hours(1), for: id) },
+                onReset: { viewModel.resetOffsetTime(for: id) })
+        }
     }
 
     // MARK: Meal bubble
@@ -306,9 +375,9 @@ struct MealEntryView: View {
     }
 
     private var mealBubble: some View {
-        let isOpen = expandedBubble == .meal
+        let isOpen = isMealBubbleOpen
         return VStack(alignment: .leading, spacing: 12) {
-            Button { toggleBubble(.meal) } label: {
+            Button { toggleMealBubble() } label: {
                 HStack(spacing: 8) {
                     if hasChosenMealGlyph { mealGlyph }
                     Text(viewModel.mealName.isEmpty
@@ -334,15 +403,22 @@ struct MealEntryView: View {
                         .padding(.horizontal, 16).padding(.vertical, 11)
                         .glassEffect(.regular.tint(Color.loopControlTint), in: Capsule())
 
-                    HStack(spacing: 10) {
-                        glassIconButton("camera.fill", tint: Color.accentColor) {
+                    HStack(spacing: 0) {
+                        mealIconButton("camera", label: Text("Meal picture", comment: "Accessibility label of the meal photo or emoji button")) {
                             showPhotoOrEmojiChoice = true
                         }
                         if !viewModel.isFavoriteEditing {
-                            glassIconButton(viewModel.isFavorited ? "heart.fill" : "heart", tint: .pink) {
+                            Spacer()
+                            // Colour only once saved, so it reads as a state.
+                            mealIconButton(viewModel.isFavorited ? "heart.fill" : "heart",
+                                           tint: viewModel.isFavorited ? .pink : .primary,
+                                           label: viewModel.isFavorited
+                                               ? Text("Remove from favorites", comment: "Accessibility label of the filled heart button")
+                                               : Text("Save as favorite", comment: "Accessibility label of the heart button")) {
                                 viewModel.toggleFavorite()
                             }
-                            glassIconButton("star.fill", tint: .yellow) {
+                            Spacer()
+                            mealIconButton("list.star", label: Text("Favorite Foods", comment: "Favorites list title")) {
                                 showFavorites = true
                             }
                         }
@@ -361,15 +437,19 @@ struct MealEntryView: View {
         .sheet(isPresented: $showFavorites) { favoritesSheet }
     }
 
-    private func glassIconButton(_ symbol: String, tint: Color, action: @escaping () -> Void) -> some View {
+    /// The same round outline buttons as under the time panel.
+    private func mealIconButton(_ symbol: String, tint: Color = .primary, label: Text,
+                                action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Image(systemName: symbol)
-                .font(.title3)
-                .symbolRenderingMode(.hierarchical)
-                .foregroundStyle(tint)
-                .frame(width: 46, height: 46)
+            RoundGlassButton.face {
+                Image(systemName: symbol)
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(tint)
+                    .contentTransition(.symbolEffect(.replace))
+            }
         }
         .buttonStyle(GlassButtonStyle(in: Circle()))
+        .accessibilityLabel(label)
     }
 
     private var favoritesSheet: some View {
@@ -386,7 +466,7 @@ struct MealEntryView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(NSLocalizedString("Done", comment: "Done")) { showFavorites = false }
+                    Button(NSLocalizedString("Cancel", comment: "Cancel")) { showFavorites = false }
                 }
             }
         }
@@ -483,33 +563,18 @@ struct MealEntryView: View {
                         }
                     }
 
-                    // Offset time matches Absorption Time: a semibold glass chip
-                    // opening a wheel popover with the native picker highlighter.
+                    // Offset time: a chip opening the same panel as the meal time.
                     settingRow("Offset Time") {
-                        Button { offsetPickerBlockID = id } label: {
-                            Text(block.wrappedValue.offsetTime, style: .time)
+                        Button { openTimePanel(.block(id)) } label: {
+                            Text(MealDay.timeText(block.wrappedValue.offsetTime))
                                 .font(.subheadline.weight(.semibold))
                                 .monospacedDigit()
                                 .foregroundStyle(.primary)
                                 .padding(.horizontal, 14)
                                 .padding(.vertical, 8)
                         }
-                        .buttonStyle(GlassButtonStyle(in: Capsule()))
-                        .popover(isPresented: Binding(
-                            get: { offsetPickerBlockID == id },
-                            set: { if !$0 { offsetPickerBlockID = nil } }
-                        )) {
-                            pickerHitShield {
-                                Picker("", selection: offsetTimeBinding(block)) {
-                                    ForEach(offsetTimeOptions(for: block.wrappedValue.offsetTime), id: \.self) { time in
-                                        Text(time, style: .time).tag(time)
-                                    }
-                                }
-                                .pickerStyle(.wheel)
-                                .labelsHidden()
-                            }
-                            .presentationCompactAdaptation(.popover)
-                        }
+                        .buttonStyle(timeChipStyle(.block(id)))
+                        .modifier(tracksChip(.block(id)))
                     }
 
                     // Food type
@@ -648,31 +713,286 @@ struct MealEntryView: View {
                by: 1800).map { $0 }
     }
 
-    private func offsetTimeBinding(_ block: Binding<MealCarbSubBlock>) -> Binding<Date> {
-        Binding(
-            get: { roundedOffsetTime(block.wrappedValue.offsetTime) },
-            set: { block.wrappedValue.offsetTime = $0 }
-        )
+    private func absorptionText(_ t: TimeInterval) -> String {
+        String(format: "%.1f h", t / 3600)
+    }
+}
+
+// MARK: - Time panel
+
+/// Day arithmetic for the meal and offset times, counted in days from today.
+enum MealDay {
+    static func offset(of date: Date) -> Int {
+        let calendar = Calendar.current
+        return calendar.dateComponents([.day], from: calendar.startOfDay(for: Date()),
+                                       to: calendar.startOfDay(for: date)).day ?? 0
     }
 
-    private func offsetTimeOptions(for date: Date) -> [Date] {
-        let calendar = Calendar.current
-        let startOfDay = calendar.startOfDay(for: date)
-        return stride(from: 0, through: 23 * 60 + 55, by: 5).compactMap { minutes in
-            calendar.date(byAdding: .minute, value: minutes, to: startOfDay)
+    /// The same clock time on another day.
+    static func move(_ date: Date, toDay day: Int) -> Date {
+        Calendar.current.date(byAdding: .day, value: day - offset(of: date), to: date) ?? date
+    }
+
+    /// "Yesterday", "Today", "Tomorrow", or the date itself for any other day.
+    static func name(of date: Date) -> String { nameFormatter.string(from: date) }
+
+    /// The clock time, led by the day when it is not today, so a time on another
+    /// day can never pass for one today.
+    static func timeText(_ date: Date) -> String {
+        let time = date.formatted(date: .omitted, time: .shortened)
+        return offset(of: date) == 0 ? time : "\(name(of: date)) \(time)"
+    }
+
+    private static let nameFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateStyle = .medium
+        formatter.timeStyle = .none
+        formatter.doesRelativeDateFormatting = true
+        return formatter
+    }()
+}
+
+private struct ChipFrameReader: ViewModifier {
+    let coordinateSpace: String
+    let onChange: (CGRect) -> Void
+
+    func body(content: Content) -> some View {
+        content.onGeometryChange(for: CGRect.self) { $0.frame(in: .named(coordinateSpace)) } action: { onChange($0) }
+    }
+}
+
+/// Hour and minute wheels on a glass panel, over three round glass buttons:
+/// the day, a step forward, and hold-to-reset. Both times on the meal screen use it.
+private struct TimePickerPanel: View {
+    @Binding var date: Date
+    let stepTitle: Text
+    let stepLabel: Text
+    let resetLabel: Text
+    let onStep: () -> Void
+    let onReset: () -> Void
+
+    static let openAnimation: Animation = .spring(response: 0.40, dampingFraction: 0.78)
+    static let closeAnimation: Animation = .spring(response: 0.30, dampingFraction: 0.92)
+
+    private static let wheelSize = CGSize(width: 232, height: 196)
+    private static let wheelInset: CGFloat = 6
+    private static let buttonGap: CGFloat = 9
+    private static let cornerRadius: CGFloat = 34
+    static let size = CGSize(width: wheelSize.width + 2 * wheelInset,
+                             height: wheelSize.height + 2 * wheelInset + buttonGap + RoundGlassButton.diameter)
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isSettled = false
+
+    var body: some View {
+        // `spacing` is the distance at which glass merges. Small, so the buttons pull
+        // away from the panel like drops, and the hold ring stays apart from both.
+        GlassEffectContainer(spacing: 2) {
+            VStack(spacing: Self.buttonGap) {
+                TimeWheels(date: $date)
+                    .frame(width: Self.wheelSize.width, height: Self.wheelSize.height)
+                    .padding(Self.wheelInset)
+                    .contentShape(RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous))
+                    .onTapGesture {}
+                    .glassEffect(.regular, in: RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous))
+
+                HStack(spacing: 20) {
+                    emerging(0) { dayButton }
+                    emerging(1) { stepButton }
+                    emerging(2) { HoldToResetButton(label: resetLabel, action: onReset) }
+                }
+            }
+        }
+        .onAppear { isSettled = true }
+    }
+
+    /// Each button drops out from under the panel, a beat after the one before.
+    private func emerging<Content: View>(_ index: Double, @ViewBuilder content: () -> Content) -> some View {
+        let isOut = isSettled || reduceMotion
+        return content()
+            .scaleEffect(isOut ? 1 : 0.5)
+            .offset(y: isOut ? 0 : -(RoundGlassButton.diameter + Self.buttonGap) * 0.8)
+            .animation(.spring(response: 0.46, dampingFraction: 0.70).delay(0.06 + 0.05 * index), value: isSettled)
+    }
+
+    private var dayButton: some View {
+        Menu {
+            // Keeps the clock time and changes only the day.
+            Picker("", selection: Binding(
+                get: { MealDay.offset(of: date) },
+                set: { date = MealDay.move(date, toDay: $0) }
+            )) {
+                ForEach([-1, 0, 1], id: \.self) { day in
+                    Text(MealDay.name(of: MealDay.move(Date(), toDay: day))).tag(day)
+                }
+            }
+            .pickerStyle(.inline)
+        } label: {
+            RoundGlassButton.face {
+                Image(systemName: "calendar")
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(MealDay.offset(of: date) == 0 ? Color.primary : Color.accentColor)
+            }
+        }
+        .buttonStyle(GlassButtonStyle(in: Circle()))
+        .accessibilityLabel(Text("Day", comment: "Accessibility label of the day button"))
+        .accessibilityValue(Text(MealDay.name(of: date)))
+    }
+
+    private var stepButton: some View {
+        Button(action: onStep) {
+            RoundGlassButton.face {
+                stepTitle
+                    .font(.system(.subheadline, design: .rounded).weight(.semibold))
+                    .foregroundStyle(Color.primary)
+            }
+        }
+        .buttonStyle(GlassButtonStyle(in: Circle()))
+        .accessibilityLabel(stepLabel)
+    }
+}
+
+/// The shared size of the meal screen's round buttons.
+private enum RoundGlassButton {
+    static let diameter: CGFloat = 48
+
+    static func face<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        content()
+            .frame(width: diameter, height: diameter)
+            .contentShape(Circle())
+    }
+}
+
+/// The system's hour and minute wheels. UIKit's own picker, because it draws its
+/// rounded selection bar at whatever width it is given, where SwiftUI's wheel
+/// style keeps its full width and gets the bar's ends cut off.
+private struct TimeWheels: UIViewRepresentable {
+    @Binding var date: Date
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeUIView(context: Context) -> UIDatePicker {
+        let picker = UIDatePicker()
+        picker.datePickerMode = .time
+        picker.preferredDatePickerStyle = .wheels
+        picker.date = date
+        picker.addTarget(context.coordinator, action: #selector(Coordinator.changed(_:)), for: .valueChanged)
+        return picker
+    }
+
+    func updateUIView(_ picker: UIDatePicker, context: Context) {
+        context.coordinator.parent = self
+        // Only when the minute differs, so a redraw never stops a spinning wheel.
+        if !Calendar.current.isDate(picker.date, equalTo: date, toGranularity: .minute) {
+            picker.setDate(date, animated: true)
         }
     }
 
-    private func roundedOffsetTime(_ date: Date) -> Date {
-        let calendar = Calendar.current
-        let components = calendar.dateComponents([.hour, .minute], from: date)
-        let minutes = (components.hour ?? 0) * 60 + (components.minute ?? 0)
-        let roundedMinutes = min(23 * 60 + 55, Int((Double(minutes) / 5).rounded()) * 5)
-        return calendar.date(byAdding: .minute, value: roundedMinutes, to: calendar.startOfDay(for: date)) ?? date
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UIDatePicker, context: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions(by: uiView.intrinsicContentSize)
     }
 
-    private func absorptionText(_ t: TimeInterval) -> String {
-        String(format: "%.1f h", t / 3600)
+    final class Coordinator: NSObject {
+        var parent: TimeWheels
+        init(_ parent: TimeWheels) { self.parent = parent }
+
+        @objc func changed(_ picker: UIDatePicker) { parent.date = picker.date }
+    }
+}
+
+/// A round glass button that acts only after being held, like a console game's
+/// hold prompt: while held, a ring of the same glass closes clockwise around it,
+/// a small gap away. At rest there is no ring. Let go early and it runs back, so a
+/// stray tap cannot throw away a chosen time.
+private struct HoldToResetButton: View {
+    let label: Text
+    let action: () -> Void
+
+    private static let holdDuration = 0.8
+    private static let ringWidth: CGFloat = 3.5
+    private static let ringGap: CGFloat = 3
+
+    @State private var isPressed = false
+    @State private var fill: CGFloat = 0
+    /// Drops to 0 at the end, so the closed ring thins away.
+    @State private var fillWidth = ringWidth
+    @State private var turns = 0.0
+    @State private var completed = 0
+
+    var body: some View {
+        RoundGlassButton.face {
+            Image(systemName: "arrow.counterclockwise")
+                .font(.body.weight(.semibold))
+                .foregroundStyle(Color.primary)
+                .rotationEffect(.degrees(-360 * turns))
+        }
+        // Not `.interactive()`: that swells under the finger and covers the ring.
+        .glassEffect(glass, in: Circle())
+        .background {
+            Color.clear
+                .glassEffect(glass, in: HoldRing(progress: fill, width: fillWidth))
+                .padding(-(Self.ringGap + Self.ringWidth / 2))
+                .allowsHitTesting(false)
+        }
+        .onLongPressGesture(minimumDuration: Self.holdDuration, maximumDistance: 40, perform: finish,
+                            onPressingChanged: pressingChanged)
+        .sensoryFeedback(.impact(weight: .light), trigger: isPressed) { _, new in new }
+        .sensoryFeedback(.success, trigger: completed)
+        .accessibilityElement()
+        .accessibilityLabel(label)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction { action() }
+    }
+
+    /// One glass for the button and its ring, in the app's selected tint while
+    /// held: untinted, a thin ring is lost against the background.
+    private var glass: Glass {
+        isPressed ? .regular.tint(Color.loopSelectionTint) : .regular
+    }
+
+    private func pressingChanged(_ pressing: Bool) {
+        isPressed = pressing
+        if pressing {
+            fillWidth = Self.ringWidth
+            withAnimation(.linear(duration: Self.holdDuration)) { fill = 1 }
+        } else if fillWidth > 0 {
+            withAnimation(.smooth(duration: 0.3)) { fill = 0 }
+        }
+    }
+
+    /// The closed ring thins away while the arrow makes one turn back.
+    private func finish() {
+        completed += 1
+        fill = 1
+        withAnimation(.smooth(duration: 0.35)) {
+            fillWidth = 0
+        } completion: {
+            if !isPressed { fill = 0 }
+        }
+        withAnimation(.spring(response: 0.6, dampingFraction: 0.75)) { turns += 1 }
+        action()
+    }
+}
+
+/// The closed part of a ring, clockwise from the top, centred on its frame's edge.
+private struct HoldRing: Shape {
+    var progress: CGFloat
+    var width: CGFloat
+
+    var animatableData: AnimatablePair<CGFloat, CGFloat> {
+        get { AnimatablePair(progress, width) }
+        set { progress = newValue.first; width = newValue.second }
+    }
+
+    func path(in rect: CGRect) -> Path {
+        // Below these it is only two round caps or a hairline of glass edge, which
+        // would linger as the ring runs back or thins away.
+        guard progress > 0.02, width > 1 else { return Path() }
+        return Path { path in
+            path.addArc(center: CGPoint(x: rect.midX, y: rect.midY), radius: rect.width / 2,
+                        startAngle: .degrees(-90), endAngle: .degrees(-90 + 360 * progress), clockwise: false)
+        }
+        .strokedPath(StrokeStyle(lineWidth: width, lineCap: .round))
     }
 }
 

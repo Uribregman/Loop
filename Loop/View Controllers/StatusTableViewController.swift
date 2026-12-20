@@ -1924,6 +1924,7 @@ final class StatusTableViewController: LoopChartsTableViewController {
         } else {
             // Redesigned meal-entry screen (§7) for fresh manual entry.
             let viewModel = MealEntryViewModel(delegate: deviceManager)
+            viewModel.deleteHandler = deviceManager.loopManager.deleteCarbEntryOnMain
             let mealEntryView = MealEntryView(viewModel: viewModel)
                 .environmentObject(deviceManager.displayGlucosePreference)
             let hostingController = DismissibleHostingController(rootView: mealEntryView, isModalInPresentation: false)

@@ -495,6 +495,14 @@ final class BolusEntryViewModel: ObservableObject {
         }
     }
 
+    /// "Yesterday", "Tomorrow", … when the carbs are not for today, else nil.
+    var carbEntryDayString: String? {
+        guard let startDate = potentialCarbEntry?.startDate, MealDay.offset(of: startDate) != 0 else {
+            return nil
+        }
+        return MealDay.name(of: startDate)
+    }
+
     // MARK: - Data upkeep
     func update() async {
         dispatchPrecondition(condition: .onQueue(.main))

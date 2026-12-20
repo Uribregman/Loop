@@ -597,11 +597,7 @@ final class CarbAbsorptionViewController: LoopChartsTableViewController, Identif
             let entries = meals[indexPath.row].map { $0.entry }.filter { $0.createdByCurrentApp }
             guard !entries.isEmpty else { return }
             let viewModel = MealEntryViewModel(delegate: deviceManager, editing: entries)
-            viewModel.deleteHandler = { [weak self] entry, done in
-                self?.deviceManager.loopManager.deleteCarbEntry(entry) { _ in
-                    DispatchQueue.main.async { done() }
-                }
-            }
+            viewModel.deleteHandler = deviceManager.loopManager.deleteCarbEntryOnMain
             let mealEntryView = MealEntryView(viewModel: viewModel)
                 .environmentObject(deviceManager.displayGlucosePreference)
             let hostingController = DismissibleHostingController(rootView: mealEntryView, isModalInPresentation: false)
@@ -617,11 +613,7 @@ final class CarbAbsorptionViewController: LoopChartsTableViewController, Identif
         // different apps depending on which tab you were on. Both now use
         // `MealEntryView`; a single entry is just a one-component meal.
         let viewModel = MealEntryViewModel(delegate: deviceManager, editing: [originalCarbEntry])
-        viewModel.deleteHandler = { [weak self] entry, done in
-            self?.deviceManager.loopManager.deleteCarbEntry(entry) { _ in
-                DispatchQueue.main.async { done() }
-            }
-        }
+        viewModel.deleteHandler = deviceManager.loopManager.deleteCarbEntryOnMain
         let mealEntryView = MealEntryView(viewModel: viewModel)
             .environmentObject(deviceManager.displayGlucosePreference)
         let hostingController = DismissibleHostingController(rootView: mealEntryView, isModalInPresentation: false)
@@ -694,6 +686,7 @@ final class CarbAbsorptionViewController: LoopChartsTableViewController, Identif
         // non-looping users and is left alone.)
         if historyMode == .meals || !(FeatureFlags.simpleBolusCalculatorEnabled && !automaticDosingStatus.automaticDosingEnabled) {
             let viewModel = MealEntryViewModel(delegate: deviceManager)
+            viewModel.deleteHandler = deviceManager.loopManager.deleteCarbEntryOnMain
             let mealEntryView = MealEntryView(viewModel: viewModel)
                 .environmentObject(deviceManager.displayGlucosePreference)
             let hostingController = DismissibleHostingController(rootView: mealEntryView, isModalInPresentation: false)

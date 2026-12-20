@@ -29,6 +29,8 @@ struct MealCarbSubBlock: Identifiable {
     var amountText: String = ""
     /// Per-sub-block start time; defaults to meal time when created (§7.3).
     var offsetTime: Date
+    /// Start time of the saved record behind this box; nil for a new box.
+    var originalTime: Date? = nil
     /// Selected emoji (food-type classification, functionally wired to absorption).
     /// Defaults to the taco (normal carbs) preset.
     var foodEmoji: String = MealFoodEmoji.medium
@@ -82,14 +84,13 @@ final class MealEntryViewModel: ObservableObject {
     static let defaultMealEmoji = "🍽️"
     @Published var mealEmoji: String = MealEntryViewModel.defaultMealEmoji
     @Published var mealTime: Date = Date()
-    /// Meal-level offset/start time, shown below the main time. The "+15" preset
-    /// affects THIS, not the main meal time. Changing it propagates to every box.
+    /// Start time given to new boxes. Follows the meal time, and changing it
+    /// propagates to every box.
     @Published var offsetTime: Date = Date()
     @Published var subBlocks: [MealCarbSubBlock]
 
     @Published var favoriteMeals = FavoriteMealStore.all()
     @Published var isFavorited = false
-    @Published var didUsePlus15 = false
     private var savedFavoriteID: String?
 
     /// When set, the view pushes the bolus screen for the just-saved meal.
@@ -98,9 +99,23 @@ final class MealEntryViewModel: ObservableObject {
     /// Editing an existing meal from history sets this so the view dismisses on save.
     @Published var shouldDismiss = false
 
-    /// The existing records being edited, if this VM was opened from history.
-    private var editingEntries: [StoredCarbEntry] = []
-    var isEditing: Bool { !editingEntries.isEmpty }
+    /// The carb record behind each box, by box id. Continue saves every box but the
+    /// first before the bolus screen, so coming back from there and continuing again
+    /// must update those records: adding them once more would count the carbs twice.
+    private struct SavedRecord {
+        /// As the meal was opened; nil for a box added on this screen.
+        let original: StoredCarbEntry?
+        /// As it is in the carb store now; nil once deleted.
+        var current: StoredCarbEntry?
+    }
+    private var savedRecords: [UUID: SavedRecord] = [:]
+    /// Continue has changed the carb store, so closing must go through `discardChanges()`.
+    @Published private(set) var hasUnconfirmedChanges = false
+
+    /// True when this VM was opened from history to edit an existing meal.
+    private(set) var isEditing = false
+    /// Meal time the edited meal was opened with; nil for a new meal.
+    private var originalMealTime: Date?
 
     /// FAVORITE-EDITING MODE (Settings → Favorite Foods): the same meal-entry
     /// UI edits a FavoriteMeal. submit() saves ONLY to FavoriteMealStore —
@@ -108,15 +123,19 @@ final class MealEntryViewModel: ObservableObject {
     private var editingFavorite: FavoriteMeal?
     private(set) var isFavoriteEditing = false
 
-    /// Supplied by the caller (history screen) to delete a record when a box is
-    /// removed while editing. Calls the completion when done.
+    /// Supplied by the caller to delete a carb record. Calls the completion when done.
     var deleteHandler: ((StoredCarbEntry, @escaping () -> Void) -> Void)?
 
     /// How many original records would be deleted by the current edit (removed boxes).
     var pendingDeletionCount: Int {
         guard isEditing else { return 0 }
-        let validBoxes = subBlocks.filter { $0.hasValidAmount }.count
-        return max(0, editingEntries.count - validBoxes)
+        return unclaimedRecords.filter { $0.value.original != nil }.count
+    }
+
+    /// Records still in the carb store whose box was removed or emptied.
+    private var unclaimedRecords: [UUID: SavedRecord] {
+        let boxes = Set(subBlocks.filter { $0.hasValidAmount }.map(\.id))
+        return savedRecords.filter { $0.value.current != nil && !boxes.contains($0.key) }
     }
 
     private let maxQuantity = LoopConstants.maxCarbEntryQuantity
@@ -143,6 +162,7 @@ final class MealEntryViewModel: ObservableObject {
         let metadata = MealMetadataStore.match(entries: sorted)
         let blocks: [MealCarbSubBlock] = sorted.prefix(4).map { e in
             var b = MealCarbSubBlock(offsetTime: e.startDate,
+                                     originalTime: e.startDate,
                                      absorptionTime: e.absorptionTime ?? absorption.medium)
             b.foodEmoji = e.foodType ?? ""
             if b.foodEmoji == MealFoodEmoji.slow { b.kind = .fpu }
@@ -155,12 +175,18 @@ final class MealEntryViewModel: ObservableObject {
 
         self.delegate = delegate
         self.defaultAbsorptionTimes = absorption
-        self.editingEntries = sorted
+        self.isEditing = true
         // Use the saved meal time when available (distinct from the earliest
         // component start), else fall back to the earliest component start.
         self.mealTime = metadata?.mealTime ?? start
+        self.originalMealTime = metadata?.mealTime ?? start
         self.offsetTime = start
         self.subBlocks = blocks
+        // Records past the box limit get no box, so they count as removed.
+        for (index, entry) in sorted.enumerated() {
+            let id = index < blocks.count ? blocks[index].id : UUID()
+            savedRecords[id] = SavedRecord(original: entry, current: entry)
+        }
 
         // Restore the meal name + photo that StoredCarbEntry can't hold.
         if let metadata {
@@ -249,25 +275,43 @@ final class MealEntryViewModel: ObservableObject {
         if let first = trimmed.first { subBlocks[idx].foodEmoji = String(first) }
     }
 
-    // MARK: - Time presets
+    // MARK: - Time controls
 
-    /// "+15" preset — sets the OFFSET time to 15 minutes from now WITHOUT touching
-    /// the main meal time. Marks itself used so the UI can dim it afterwards.
-    func setOffsetPlus15() {
-        offsetTime = Date().addingTimeInterval(15 * 60)
-        didUsePlus15 = true
+    /// Presses of "+15" / "+1 hour", for the haptic.
+    @Published private(set) var timeStepCount = 0
+
+    /// Sets the meal time; every box follows it.
+    func setMealTime(_ date: Date) {
+        mealTime = date
+        offsetTime = date
         propagateOffset()
     }
 
-    @Published var didUsePlus15Meal = false
+    /// "+15": 15 minutes after the time SHOWN (not after now), any number of times.
+    func addToMealTime(_ interval: TimeInterval) {
+        setMealTime(mealTime.addingTimeInterval(interval))
+        timeStepCount += 1
+    }
 
-    /// "+15" preset on the MAIN meal time — moves the meal time (and, as with any
-    /// main-time change, the offset follows it).
-    func setMealTimePlus15() {
-        mealTime = Date().addingTimeInterval(15 * 60)
-        offsetTime = mealTime
-        propagateOffset()
-        didUsePlus15Meal = true
+    /// "+1 hour" on one box, any number of times.
+    func addToOffsetTime(_ interval: TimeInterval, for id: UUID) {
+        guard let idx = subBlocks.firstIndex(where: { $0.id == id }) else { return }
+        subBlocks[idx].offsetTime = subBlocks[idx].offsetTime.addingTimeInterval(interval)
+        timeStepCount += 1
+    }
+
+    /// Back to the saved times when editing a meal, to now for a new one.
+    func resetMealTime() {
+        setMealTime(originalMealTime ?? Date())
+        for i in subBlocks.indices {
+            if let original = subBlocks[i].originalTime { subBlocks[i].offsetTime = original }
+        }
+    }
+
+    /// Back to the box's saved time, or to the meal time for a new box.
+    func resetOffsetTime(for id: UUID) {
+        guard let idx = subBlocks.firstIndex(where: { $0.id == id }) else { return }
+        subBlocks[idx].offsetTime = subBlocks[idx].originalTime ?? mealTime
     }
 
     /// Apply the meal-level offset time to every carb box.
@@ -373,11 +417,7 @@ final class MealEntryViewModel: ObservableObject {
 
         saveMealMetadata(for: entries)
 
-        if isEditing {
-            submitEdits(entries: entries, delegate: delegate)
-        } else {
-            submitNewMeal(entries: entries, delegate: delegate)
-        }
+        save(entries: entries, boxIDs: subBlocks.filter { $0.hasValidAmount }.map(\.id), delegate: delegate)
     }
 
     /// Favorite-editing save: writes the FavoriteMeal (new or replaced) to
@@ -433,27 +473,35 @@ final class MealEntryViewModel: ObservableObject {
         ))
     }
 
-    /// New meal → behave like the old carb→bolus flow: the FIRST box is handed to
-    /// the bolus screen as a potential entry (so the recommended bolus auto-fills
-    /// and the button reads "Save Carbs and Deliver"/"Save without Bolusing"), and
-    /// any extra boxes are saved immediately.
-    private func submitNewMeal(entries: [NewCarbEntry], delegate: CarbEntryViewModelDelegate) {
-        isSaving = true
-        let first = entries[0]
+    /// The FIRST box is handed to the bolus screen as a potential entry (replacing its
+    /// record when editing), so the recommended bolus auto-fills and the button reads
+    /// "Save Carbs and Deliver"/"Save without Bolusing". The other boxes are saved, and
+    /// removed ones deleted, right away.
+    private func save(entries: [NewCarbEntry], boxIDs: [UUID], delegate: CarbEntryViewModelDelegate) {
         let firstEmoji = subBlocks.first(where: { $0.hasValidAmount })?.foodEmoji ?? ""
-        let extras = Array(entries.dropFirst())
+
         Task { @MainActor in
-            // Save the extra boxes ONE AT A TIME — concurrent addCarbEntry calls
-            // (3+ at once for a 4-component meal) raced inside the carb store.
-            for entry in extras {
-                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                    delegate.addCarbEntry(entry, replacing: nil) { _ in cont.resume() }
+            // ONE AT A TIME — concurrent addCarbEntry calls (3+ at once for a
+            // 4-component meal) raced inside the carb store.
+            for (id, entry) in zip(boxIDs, entries).dropFirst() {
+                let record = savedRecords[id]
+                if let stored = await store(entry, replacing: record?.current, delegate: delegate) {
+                    savedRecords[id] = SavedRecord(original: record?.original, current: stored)
+                    hasUnconfirmedChanges = true
                 }
             }
+            for (id, record) in unclaimedRecords {
+                guard let current = record.current else { continue }
+                await delete(current)
+                savedRecords[id]?.current = nil
+                hasUnconfirmedChanges = true
+            }
+
             let vm = BolusEntryViewModel(
                 delegate: delegate,
                 screenWidth: UIScreen.main.bounds.width,
-                potentialCarbEntry: first,
+                originalCarbEntry: savedRecords[boxIDs[0]]?.current,
+                potentialCarbEntry: entries[0],
                 selectedCarbAbsorptionTimeEmoji: firstEmoji
             )
             vm.analyticsServicesManager = delegate.analyticsServicesManager
@@ -470,58 +518,53 @@ final class MealEntryViewModel: ObservableObject {
         }
     }
 
-    /// Editing an existing meal → like the new-meal flow, the FIRST box is handed
-    /// to the bolus screen (as a replacement of its original record) so the user
-    /// can bolus for the edit; any extra boxes are replaced/added immediately and
-    /// removed boxes are deleted. Previously this path just saved and dismissed,
-    /// which skipped the bolus screen entirely — that was the reported bug.
-    private func submitEdits(entries: [NewCarbEntry], delegate: CarbEntryViewModelDelegate) {
-        isSaving = true
-        let originals = editingEntries
-        let first = entries[0]
-        let firstOriginal = originals.first
-        let firstEmoji = subBlocks.first(where: { $0.hasValidAmount })?.foodEmoji ?? ""
-        // Extras (everything after the first) keep index-paired replacements.
-        let extras = Array(entries.enumerated().dropFirst())
-        let toDelete = originals.count > entries.count ? Array(originals[entries.count...]) : []
-
+    /// Cancel after coming back from the bolus screen: puts the carb store back as it
+    /// was when this screen opened.
+    func discardChanges() {
+        guard hasUnconfirmedChanges, let delegate else { return }
+        hasUnconfirmedChanges = false
+        let records = savedRecords.values
+        savedRecords = [:]
         Task { @MainActor in
-            // Save/replace the extra boxes ONE AT A TIME — concurrent addCarbEntry
-            // calls (3+ at once for a 4-component meal) raced inside the carb store.
-            for (i, entry) in extras {
-                let replacing = i < originals.count ? originals[i] : nil
-                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                    delegate.addCarbEntry(entry, replacing: replacing) { _ in cont.resume() }
-                }
-            }
-            for entry in toDelete {
-                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                    if let deleteHandler {
-                        deleteHandler(entry) { cont.resume() }
-                    } else {
-                        cont.resume()
-                    }
-                }
-            }
-
-            // Hand the first box to the bolus screen, replacing its original record
-            // there (so the recommended bolus accounts for the edited carbs).
-            let vm = BolusEntryViewModel(
-                delegate: delegate,
-                screenWidth: UIScreen.main.bounds.width,
-                originalCarbEntry: firstOriginal,
-                potentialCarbEntry: first,
-                selectedCarbAbsorptionTimeEmoji: firstEmoji
-            )
-            vm.analyticsServicesManager = delegate.analyticsServicesManager
-            bolusViewModel = vm
-            isSaving = false
-            Task { @MainActor in
-                await vm.generateRecommendationAndStartObserving()
-                if let rec = vm.recommendedBolusAmount, rec > 0 {
-                    vm.updateEnteredBolus(rec)
+            for record in records where record.current != record.original {
+                if let original = record.original {
+                    let entry = NewCarbEntry(quantity: original.quantity, startDate: original.startDate,
+                                             foodType: original.foodType, absorptionTime: original.absorptionTime)
+                    _ = await store(entry, replacing: record.current, delegate: delegate)
+                } else if let current = record.current {
+                    await delete(current)
                 }
             }
         }
+    }
+
+    private func store(_ entry: NewCarbEntry, replacing old: StoredCarbEntry?,
+                       delegate: CarbEntryViewModelDelegate) async -> StoredCarbEntry? {
+        await withCheckedContinuation { continuation in
+            delegate.addCarbEntry(entry, replacing: old) { result in
+                if case .success(let stored) = result {
+                    continuation.resume(returning: stored)
+                } else {
+                    continuation.resume(returning: nil)
+                }
+            }
+        }
+    }
+
+    private func delete(_ entry: StoredCarbEntry) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            if let deleteHandler {
+                deleteHandler(entry) { continuation.resume() }
+            } else {
+                continuation.resume()
+            }
+        }
+    }
+}
+
+extension LoopDataManager {
+    /// For `MealEntryViewModel.deleteHandler`.
+    func deleteCarbEntryOnMain(_ entry: StoredCarbEntry, completion: @escaping () -> Void) {
+        deleteCarbEntry(entry) { _ in DispatchQueue.main.async(execute: completion) }
     }
 }

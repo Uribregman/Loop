@@ -232,7 +232,7 @@ struct BolusEntryView: View {
 
                 Spacer()
 
-                Text(viewModel.carbEntryDateAndAbsorptionTimeString!)
+                Text([viewModel.carbEntryDayString, viewModel.carbEntryDateAndAbsorptionTimeString!].compactMap { $0 }.joined(separator: " "))
                     .foregroundColor(Color(.secondaryLabel))
             }
         }
